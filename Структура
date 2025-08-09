@@ -1,0 +1,293 @@
+telbot-ipn/
+│
+├── .env
+├── requirements.txt
+├── bot.py
+└── app/
+    ├── __init__.py
+    ├── config.py
+    ├── db.py
+    ├── models.py
+    ├── states.py
+    ├── utils/
+    │   ├── __init__.py
+    │   ├── email_sender.py
+    │   └── logger.py
+    └── handlers/
+        ├── __init__.py
+        ├──auth.py
+        ├──instructions.py
+        ├──instructions_menu.py
+        ├──main_menu.py
+        ├──publish_instructions.py
+        ├──suggestions.py
+        ├──suggestions_menu.py
+        ├──ticket_reactions.py
+        ├──ticket_solutions.py
+        ├──tickets.py
+        └──tickets_menu.py
+# app/handlers/ticket_solutions.py
+
+from aiogram import Router, F, Bot
+from aiogram.types import CallbackQuery, Message, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.fsm.context import FSMContext
+from sqlalchemy import select, func
+
+from app.db import AsyncSessionLocal
+from app.models import TicketSolution, TicketSolutionReaction, TicketReaction
+from app.states import TicketSolutionStates
+from app.handlers.tickets import CB_HELPFUL, CB_SOLUTION_HELPED, CB_SOLUTION_BAYAN
+from app.config import SUPPORT_CHAT_ID, TICKET_TOPIC_ID
+
+router = Router(name="ticket_solutions")
+
+
+def make_solution_keyboard(sol_id: int, helped: int, bayan: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"✅ Решение помогло {helped}",
+            callback_data=f"{CB_SOLUTION_HELPED}{sol_id}"
+        )],
+        [InlineKeyboardButton(
+            text=f"❌ Баян/Не работает {bayan}",
+            callback_data=f"{CB_SOLUTION_BAYAN}{sol_id}"
+        )],
+    ])
+app
+handlers
+__init__.py
+auth.py
+instructions.py
+instructions_menu.py
+main_menu.py
+publish_instructions.py
+suggestions.py
+suggestions_menu.py
+ticket_reactions.py
+ticket_solutions.py
+tickets.py
+tickets_menu.py
+utils
+__init__.py
+config.py
+db.py
+models.py
+states.py
+.env
+bot.py
+bot_database.db
+requirements.txt
+test_db.py
+Структура
+
+@router.callback_query(F.data.startswith(CB_HELPFUL))
+async def start_solution_flow(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    ticket_id = int(cb.data.replace(CB_HELPFUL, ""))
+    # сохраняем ticket_id и попросим решение в ЛС
+    await state.update_data(solution_ticket_id=ticket_id)
+    prompt = await bot.send_message(
+        chat_id=cb.from_user.id,
+        text=(
+            f"📝 Напиши своё решение для тикета #{ticket_id}.\n"
+            "После отправки ответ будет автоматически опубликован в супергруппе."
+        )
+    )
+    await state.update_data(prompt_message_id=prompt.message_id)
+    await state.set_state(TicketSolutionStates.waiting_solution_text)
+
+    # в группе только alert
+    await cb.answer("Проверь личные сообщения бота 👆", show_alert=True)
+
+
+@router.message(
+    TicketSolutionStates.waiting_solution_text,
+    F.chat.type == "private"
+)
+async def process_solution_text(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    ticket_id = data["solution_ticket_id"]
+    prompt_id = data["prompt_message_id"]
+    sol_text  = message.text.strip()
+
+    # удаляем prompt и сам ответ пользователя
+    await bot.delete_message(chat_id=message.chat.id, message_id=prompt_id)
+    await message.delete()
+
+    # сохраняем решение в БД
+    async with AsyncSessionLocal() as db:
+        sol = TicketSolution(
+            ticket_id=ticket_id,
+            user_id=message.from_user.id,
+            text=sol_text
+        )
+        db.add(sol)
+        await db.commit()
+        await db.refresh(sol)
+
+    # публикуем единым сообщением в супергруппе
+    user_name = message.from_user.full_name or message.from_user.username or "–"
+    group_text = (
+        f"💡 Решение от {user_name} для тикета #{ticket_id}:\n\n"
+        f"{sol_text}"
+    )
+    kb = make_solution_keyboard(sol.id, helped=0, bayan=0)
+    await bot.send_message(
+        chat_id=SUPPORT_CHAT_ID,
+        message_thread_id=TICKET_TOPIC_ID,
+        text=group_text,
+        reply_markup=kb
+    )
+
+    # сбрасываем FSM
+    await state.clear()
+
+
+@router.callback_query(F.data.startswith(CB_SOLUTION_HELPED))
+async def on_solution_helped(cb: CallbackQuery):
+    sol_id = int(cb.data.replace(CB_SOLUTION_HELPED, ""))
+    user_id = cb.from_user.id
+
+    async with AsyncSessionLocal() as db:
+        sol = await db.get(TicketSolution, sol_id)
+        if not sol:
+            return await cb.answer("Решение не найдено", show_alert=True)
+
+        voted_same = await db.scalar(
+            select(TicketReaction)
+            .where(
+                TicketReaction.ticket_id == sol.ticket_id,
+                TicketReaction.user_id == user_id,
+                TicketReaction.reaction_type == "same_issue"
+            )
+        )
+        if not voted_same:
+            return await cb.answer(
+                "Только тот, кто столкнулся с проблемой, может отметить решение как полезное",
+                show_alert=True
+            )
+
+        already = await db.scalar(
+            select(TicketSolutionReaction)
+            .where(
+                TicketSolutionReaction.solution_id == sol_id,
+                TicketSolutionReaction.user_id == user_id,
+                TicketSolutionReaction.reaction_type == "helped"
+            )
+        )
+        if already:
+            return await cb.answer("Ты уже голосовал за это решение!", show_alert=True)
+
+        db.add(TicketSolutionReaction(
+            solution_id=sol_id,
+            user_id=user_id,
+            reaction_type="helped"
+        ))
+        await db.commit()
+
+        helped = await db.scalar(
+            select(func.count())
+            .where(
+                TicketSolutionReaction.solution_id == sol_id,
+                TicketSolutionReaction.reaction_type == "helped"
+            )
+        )
+        bayan = await db.scalar(
+            select(func.count())
+            .where(
+                TicketSolutionReaction.solution_id == sol_id,
+                TicketSolutionReaction.reaction_type == "bayan"
+            )
+        )
+
+    await cb.message.edit_reply_markup(reply_markup=make_solution_keyboard(sol_id, helped, bayan))
+    await cb.answer("Спасибо за обратную связь!", show_alert=False)
+
+
+@router.callback_query(F.data.startswith(CB_SOLUTION_BAYAN))
+async def on_solution_bayan(cb: CallbackQuery):
+    sol_id = int(cb.data.replace(CB_SOLUTION_BAYAN, ""))
+    user_id = cb.from_user.id
+
+    async with AsyncSessionLocal() as db:
+        already = await db.scalar(
+            select(TicketSolutionReaction)
+            .where(
+                TicketSolutionReaction.solution_id == sol_id,
+                TicketSolutionReaction.user_id == user_id,
+                TicketSolutionReaction.reaction_type == "bayan"
+            )
+        )
+        if already:
+            return await cb.answer("Ты уже оценил это решение!", show_alert=True)
+
+        db.add(TicketSolutionReaction(
+            solution_id=sol_id,
+            user_id=user_id,
+            reaction_type="bayan"
+        ))
+        await db.commit()
+
+        helped = await db.scalar(
+            select(func.count())
+            .where(
+                TicketSolutionReaction.solution_id == sol_id,
+                TicketSolutionReaction.reaction_type == "helped"
+            )
+        )
+        bayan = await db.scalar(
+            select(func.count())
+            .where(
+                TicketSolutionReaction.solution_id == sol_id,
+                TicketSolutionReaction.reaction_type == "bayan"
+            )
+        )
+
+    await cb.message.edit_reply_markup(reply_markup=make_solution_keyboard(sol_id, helped, bayan))
+    await cb.answer("Твой отзыв учтён!", show_alert=False)
+    ("Ссылки на базу знаний:",
+     "ЮЛ – https://abook/article/30967?step=1\n"
+     "ФЛ – https://abook/article/30232?step=1"),
+    ("Настройка звука",
+     "При загрузке на Citrix во избежание проблем со звуком необходимо проверить настройки.\n"
+     "1. Правый клик на значок микрофона в панели задач → Открыть параметры звука.\n"
+     "2. Выберите устройство ввода/вывода и отрегулируйте громкость.\n"
+     "3. Перейдите на вкладку «Свойства устройства» → «Дополнительные свойства устройства».\n"
+     "4. В разделе «Прослушать с данного устройства» поставьте галочку и проверьте микрофон.\n"
+     "5. На вкладке «Уровни» установите мощность 65–68.\n"
+     "6. В AWP нажмите шестерёнку → Настройки звука → выберите микрофон и наушники → Применить → ОК.\n"
+     "7. Закройте AWP полностью и запустите заново с рабочего стола.\n"),
+
+    ("Установка AWP в офисе",
+     "1. Откройте Центр программного обеспечения.\n"
+     "2. На вкладке «Приложения» найдите AWP 7.22.144.282.46 Balancer и установите.\n"
+     "3. После установки откройте AWP и настройте звук.\n"
+     "4. Загрузитесь в линию через SFA-Call.\n"),
+
+    ("Работа с Citrix",
+     "1. В системном трее нажмите правой кнопкой на иконку Citrix → Расширенные параметры.\n"
+     "2. Если версия не 24.2.2000.2031 — обновите по ссылке: https://clck.ru/3NPvhT\n"
+     "3. В разделе «Рабочие столы» нажмите на шестерёнку и обновите приложение.\n"
+     "4. Выберите «Citrix AWP Test v5» и подключитесь.\n"),
+
+    ("Как загрузиться в линию",
+     "1. Откройте AWP.\n"
+     "2. Запустите SFA-Call.\n"
+     "3. Выберите нужную роль с префиксом «Опти».\n"
+     "4. Нажмите «Подключиться». \n"),
+
+    ("Как совершить исходящий звонок",
+     "1. На первой линии (где разговор с клиентом) поставьте звонок на «Холд».\n"
+     "2. Убедитесь, что нет других активных звонков.\n"
+     "3. Нажмите «Позвонить» → введите номер (с «8…») → Подтвердите.\n"),
+
+    ("Выгрузка логов",
+     "Для УРМ:\n"
+     "1. Полностью закройте AWP.\n"
+     "2. Запустите файл «выгрузка логов.bat» на рабочем столе.\n"
+     "3. Дождитесь завершения и нажмите любую кнопку.\n"
+     "4. Откройте Outlook, напишите письмо на CC_Monitoring@alfabank.ru.\n"
+     "5. В теме письма укажите «AWP LOG ФИО», в теле — описание ошибки.\n"
+     "6. Файл с логами находится на диске W.\n\n"
+     "Для офиса:\n"
+     "1. Закройте AWP.\n"
+     "2. Запустите тот же «выгрузка логов.bat».\n")
